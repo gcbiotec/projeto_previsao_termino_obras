@@ -17,7 +17,7 @@ ALPHA_PADRAO = 1.0
 ALPHAS = [0.1, 1.0, 10.0, 100.0]
 
 # Marcos de probabilidade: dias DEPOIS do prazo de referência (0 = no próprio prazo).
-VERSAO_NUCLEO = "2026-11-13"  # o app usa isto para invalidar o cache quando o núcleo muda
+VERSAO_NUCLEO = "2026-12-07d"  # o app usa isto para invalidar o cache quando o núcleo muda
 MARCOS_DIAS = (0, 30, 60, 120, 150, 180)
 MARCOS_LONGOS_DIAS = (120, 150, 180)  # segunda régua de faixas: dias depois do prazo de referência
 
@@ -129,59 +129,139 @@ class Padronizador:
         return (x - self.media_) / self.escala_
 
 
-class LogNormalAFT:
-    """AFT Log-Normal com penalização L2 nos coeficientes (intercepto livre)."""
+class Preparador:
+    """Imputação pela mediana + padronização para várias colunas (equivale ao pipeline do notebook)."""
 
-    def __init__(self, alpha: float = 1.0):
-        self.alpha = alpha
+    def fit_transform(self, X):
+        X = np.asarray(X, dtype=float).reshape(len(X), -1)
+        self.mediana_ = np.nanmedian(X, axis=0) if X.shape[1] else np.zeros(0)
+        X = np.where(np.isnan(X), self.mediana_, X)
+        self.media_ = X.mean(axis=0) if X.shape[1] else np.zeros(0)
+        dp = X.std(axis=0) if X.shape[1] else np.zeros(0)
+        self.escala_ = np.where(dp > 0, dp, 1.0)
+        return (X - self.media_) / self.escala_
+
+    def transform(self, X):
+        X = np.asarray(X, dtype=float).reshape(len(X), -1)
+        X = np.where(np.isnan(X), self.mediana_, X)
+        return (X - self.media_) / self.escala_
+
+
+class LogNormalAFT:
+    """AFT Log-Normal com censura, pesos e penalização L2 (intercepto livre).
+
+    het=True: o log do sigma também varia linearmente com a primeira covariável (o log do prazo),
+    ou seja, obras de prazos diferentes têm incertezas diferentes.
+    """
+
+    def __init__(self, alpha: float = 1.0, het: bool = False):
+        self.alpha, self.het = alpha, het
 
     @staticmethod
     def _com_intercepto(X):
-        X = np.asarray(X, dtype=float)
+        X = np.asarray(X, dtype=float).reshape(len(X), -1)
         return np.column_stack([np.ones(len(X)), X])
 
-    def fit(self, X, tempo, evento):
+    def fit(self, X, tempo, evento, w=None):
         X1 = self._com_intercepto(X)
         y = np.log(np.maximum(np.asarray(tempo, dtype=float), 1e-8))
         evento = np.asarray(evento, dtype=int)
+        w = np.ones(len(y)) if w is None else np.asarray(w, dtype=float)
         p = X1.shape[1]
+        q = 2 if (self.het and p > 1) else 1
 
         def neg_loglik(theta):
-            beta, sigma = theta[:p], np.exp(theta[p])
+            beta, gama = theta[:p], theta[p:p + q]
+            sigma = np.exp(X1[:, :q] @ gama)
             z = (y - X1 @ beta) / sigma
             loglik = np.where(
                 evento == 1,
                 norm.logpdf(z) - np.log(sigma) - y,  # concluído: densidade
                 norm.logsf(z),                       # censurado: P(T > t observado)
             )
-            return -loglik.sum() + 0.5 * self.alpha * np.sum(beta[1:] ** 2)
+            return -(w * loglik).sum() + 0.5 * self.alpha * (np.sum(beta[1:] ** 2) + np.sum(gama[1:] ** 2))
 
-        inicial = np.r_[np.median(y), np.zeros(p - 1), np.log(np.std(y) + 1e-3)]
+        inicial = np.r_[np.median(y), np.zeros(p - 1), np.log(np.std(y) + 1e-3), np.zeros(q - 1)]
         self.resultado_ = minimize(
-            neg_loglik, inicial, method="L-BFGS-B", bounds=[(None, None)] * p + [(-5, 3)]
+            neg_loglik, inicial, method="L-BFGS-B",
+            bounds=[(None, None)] * p + [(-5, 3)] + [(-3, 3)] * (q - 1),
         )
-        self.beta_, self.sigma_ = self.resultado_.x[:p], np.exp(self.resultado_.x[p])
+        self.beta_, self.gama_, self.q_ = self.resultado_.x[:p], self.resultado_.x[p:p + q], q
         return self
+
+    @property
+    def sigma_(self) -> float:
+        """Sigma no ponto médio das covariáveis (com sigma constante, é o próprio sigma)."""
+        return float(np.exp(self.gama_[0]))
 
     def mu(self, X):
         return self._com_intercepto(X) @ self.beta_
 
+    def sigma(self, X):
+        return np.exp(self._com_intercepto(X)[:, :self.q_] @ self.gama_)
+
     def sobrevivencia(self, X, tempo_relativo):
         """P(T > t)."""
         t = np.maximum(np.asarray(tempo_relativo, dtype=float), 1e-8)
-        return norm.sf((np.log(t) - self.mu(X)) / self.sigma_)
+        return norm.sf((np.log(t) - self.mu(X)) / self.sigma(X))
+
+    def amostras(self, X, n, rng):
+        return np.exp(self.mu(X)[:, None] + self.sigma(X)[:, None] * rng.standard_normal((len(X), n)))
+
+
+class RegLogistica:
+    """Regressão logística com penalização L2 (C=1), padronizando e imputando as colunas.
+
+    Equivale ao `LogisticRegression(C=1.0)` do scikit-learn (intercepto sem penalização), sem a dependência.
+    Se só houver uma classe nos dados, devolve a taxa observada suavizada.
+    """
+
+    def __init__(self, C: float = 1.0):
+        self.C = C
+
+    def fit(self, X, y):
+        y = np.asarray(y, dtype=int)
+        self.prep_ = Preparador()
+        Z = self.prep_.fit_transform(X)
+        self.constante_ = None
+        if y.min() == y.max() or Z.shape[1] == 0:
+            self.constante_ = (y.sum() + 0.5) / (len(y) + 1)
+            return self
+        Z1 = np.column_stack([np.ones(len(Z)), Z])
+        pen = np.r_[0.0, np.ones(Z.shape[1])]
+
+        def perda(th):
+            s = Z1 @ th
+            p = 1.0 / (1.0 + np.exp(-np.clip(s, -500, 500)))
+            valor = self.C * np.sum(np.logaddexp(0.0, -(2 * y - 1) * s)) + 0.5 * np.sum(pen * th ** 2)
+            grad = self.C * (Z1.T @ (p - y)) + pen * th
+            return valor, grad
+
+        r = minimize(perda, np.zeros(Z1.shape[1]), jac=True, method="L-BFGS-B")
+        self.coef_ = r.x
+        return self
+
+    def predict_proba(self, X):
+        if self.constante_ is not None:
+            return np.full(len(np.asarray(X)), self.constante_)
+        Z = self.prep_.transform(X)
+        s = np.column_stack([np.ones(len(Z)), Z]) @ self.coef_
+        return 1.0 / (1.0 + np.exp(-np.clip(s, -500, 500)))
 
 
 class ModeloObras:
-    """Envolve padronização + AFT e expõe tudo em função do prazo original (dias)."""
+    """Cenário A (contrato novo): AFT Log-Normal do tempo relativo ao prazo original, em função do prazo.
 
-    def __init__(self, alpha: float = ALPHA_PADRAO):
-        self.alpha = alpha
+    Com `het=True` (padrão, "A1h" do notebook 24) o sigma também depende do prazo.
+    """
+
+    def __init__(self, alpha: float = ALPHA_PADRAO, het: bool = True):
+        self.alpha, self.het = alpha, het
 
     def fit(self, prazo_original_dias, tempo_relativo, evento):
         log_prazo = np.log1p(np.asarray(prazo_original_dias, dtype=float))
         self.pad_ = Padronizador().fit(log_prazo)
-        self.aft_ = LogNormalAFT(self.alpha).fit(
+        self.aft_ = LogNormalAFT(self.alpha, het=self.het).fit(
             self.pad_.transform(log_prazo).reshape(-1, 1), tempo_relativo, evento
         )
         self.n_eventos_ = int(np.sum(evento))
@@ -195,7 +275,7 @@ class ModeloObras:
 
     @property
     def sigma(self) -> float:
-        return float(self.aft_.sigma_)
+        return self.aft_.sigma_
 
     @property
     def convergiu(self) -> bool:
@@ -222,7 +302,8 @@ class ModeloObras:
         ja = np.broadcast_to(np.asarray(ja_observado_rel, dtype=float), prazo.shape)
         s0 = np.maximum(self.sobrevivencia(prazo, ja), 1e-12)
         z = norm.isf(np.clip((1.0 - q) * s0, 1e-300, 1 - 1e-12))
-        return np.exp(self.aft_.mu(self._X(prazo)) + self.aft_.sigma_ * z)
+        X = self._X(prazo)
+        return np.exp(self.aft_.mu(X) + self.aft_.sigma(X) * z)
 
     def cdf_condicional(self, prazo, ja_observado_rel, t_rel):
         """P(T <= t | T > já observado), para um único contrato e vários t."""
@@ -464,3 +545,360 @@ def treinar_no_passado(df_prep: pd.DataFrame, cutoff, alpha: float = ALPHA_PADRA
         train["prazo_original_dias"], train["tempo_rel_fold"], train["evento_fold"]
     )
     return (modelo if modelo.convergiu else None), info
+
+
+
+# =========================================================================== #
+# Notebook 24 — modelo consolidado
+#   Cenário A (contrato novo): A1h (acima) + chance de aditivo de prazo (hurdle).
+#   Cenário B (em andamento): tempo que FALTA (M1/M0, "landmark" empilhado), A1h para obras no início
+#   e chance de NOVO aditivo (D2).
+# =========================================================================== #
+LANDMARKS = (0.25, 0.5, 0.75, 1.0)   # marcos: 25/50/75/100% do prazo original
+RITMO_F_MIN = 0.25                   # abaixo disso o modelo com % pago não foi treinado nem validado
+LIM_ADITIVO = (1, 30, 60, 90)        # "algum aditivo" (>= 1 dia) e aditivos de 30/60/90 dias ou mais
+N_BOOT = 200
+N_DRAWS = 40
+SEMENTE = 0
+
+
+def coluna_pct_pago(marco) -> str:
+    return "ritmo_pct_pago_hoje" if marco == "hoje" else f"ritmo_pct_pago_{int(round(marco * 100))}"
+
+
+def coluna_adit_ate(marco) -> str:
+    """Dias de aditivo de prazo já assinados até a data do marco."""
+    return f"adit_dias_ate_{int(round(marco * 100))}"
+
+
+def tem_pct_pago(df: pd.DataFrame) -> bool:
+    return all(coluna_pct_pago(L) in df.columns for L in LANDMARKS)
+
+
+def tem_adit_datados(df: pd.DataFrame) -> bool:
+    return all(coluna_adit_ate(L) in df.columns for L in LANDMARKS)
+
+
+def _pesos(ids) -> np.ndarray:
+    """Cada contrato pesa o mesmo, qualquer que seja o número de marcos em que aparece."""
+    return 1.0 / pd.Series(ids).groupby(pd.Series(ids)).transform("count").to_numpy()
+
+
+def _logit_fit(X, y):
+    return RegLogistica(C=1.0).fit(X, y)
+
+
+# --------------------------------------------------------------------------- #
+# Cenário A — chance de aditivo de prazo em contrato novo ("hurdle direto")
+# --------------------------------------------------------------------------- #
+class ModeloAditivoNovo:
+    """P(algum aditivo) × distribuição log-normal dos dias aditivados, em função do prazo original.
+
+    Obras em andamento com aditivo entram só com o que já foi aditivado (limite inferior, censura).
+    """
+
+    def fit(self, df_prep: pd.DataFrame, alpha: float = ALPHA_PADRAO):
+        base = df_prep[df_prep["flag_apto_modelagem"].eq(1)]
+        adit = base["dias_aditivados_app"].to_numpy(float)
+        ev = base["evento_conclusao"].to_numpy(int)
+        X = base[["log_prazo_original"]]
+
+        usa = (ev == 1) | (adit > 0)
+        self.logit_ = _logit_fit(X[usa], adit[usa] > 0)
+
+        pos = adit > 0
+        self.prep_pos_ = Preparador()
+        Z = self.prep_pos_.fit_transform(X[pos])
+        self.aft_pos_ = LogNormalAFT(alpha).fit(Z, adit[pos] / base["prazo_original_dias"].to_numpy(float)[pos], ev[pos])
+        self.n_contratos_, self.n_com_aditivo_ = len(base), int(pos.sum())
+        return self
+
+    def probabilidades(self, prazo) -> dict:
+        """{k: P(aditivo >= k dias)} para k em LIM_ADITIVO (k=1: algum aditivo)."""
+        prazo = float(prazo)
+        x = np.array([[np.log1p(prazo)]])
+        p_any = float(self.logit_.predict_proba(x)[0])
+        Z = self.prep_pos_.transform(x)
+        mu, s = float(self.aft_pos_.mu(Z)[0]), float(self.aft_pos_.sigma(Z)[0])
+        out = {}
+        for k in LIM_ADITIVO:
+            out[k] = p_any if k == 1 else p_any * float(norm.sf((np.log(k / prazo) - mu) / s))
+        return out
+
+
+def treinar_aditivo_novo(df_prep: pd.DataFrame, alpha: float = ALPHA_PADRAO):
+    base = df_prep[df_prep["flag_apto_modelagem"].eq(1)]
+    if len(base) < 15 or int((base["dias_aditivados_app"] > 0).sum()) < 5:
+        return None
+    return ModeloAditivoNovo().fit(df_prep, alpha)
+
+
+# --------------------------------------------------------------------------- #
+# Cenário B — tabela empilhada por marco
+# --------------------------------------------------------------------------- #
+def tabela_marcos(df_prep: pd.DataFrame) -> pd.DataFrame:
+    """Linhas empilhadas: uma por (contrato, marco) em que a obra ainda estava aberta."""
+    base = df_prep[df_prep["flag_apto_modelagem"].eq(1)]
+    partes = []
+    for L in LANDMARKS:
+        s = base[base["tempo_relativo_observado"] > L]
+        col_pct, col_ad = coluna_pct_pago(L), coluna_adit_ate(L)
+        pct = pd.to_numeric(s[col_pct], errors="coerce") if col_pct in s.columns else pd.Series(np.nan, index=s.index)
+        prazo = s["prazo_original_dias"].to_numpy(float)
+        if col_ad in s.columns:
+            ate = pd.to_numeric(s[col_ad], errors="coerce").to_numpy(float)
+            novo = np.maximum(s["dias_aditivados_app"].to_numpy(float) - ate, 0.0)
+            novo = np.where(np.isnan(ate), np.nan, novo)
+        else:
+            ate = novo = np.full(len(s), np.nan)
+        partes.append(pd.DataFrame({
+            "id_contrato": s["id_contrato"].to_numpy(),
+            "f": L,
+            "log_prazo": s["log_prazo_original"].to_numpy(float),
+            "prazo": prazo,
+            "pct_pago": np.asarray(pct, dtype=float),
+            "rest": (s["tempo_relativo_observado"] - L).to_numpy(float),
+            "evento": s["evento_conclusao"].to_numpy(int),
+            "folga_rel": 1 + ate / prazo - L,
+            "novo_adit_dias": novo,
+        }))
+    return pd.concat(partes, ignore_index=True)
+
+
+def tabela_estado(df_prep: pd.DataFrame) -> pd.DataFrame:
+    """Uma linha por contrato apto: duração relativa observada (censurada nos abertos)."""
+    base = df_prep[df_prep["flag_apto_modelagem"].eq(1)]
+    return pd.DataFrame({
+        "id_contrato": base["id_contrato"].to_numpy(),
+        "log_prazo": base["log_prazo_original"].to_numpy(float),
+        "R": base["tempo_relativo_observado"].to_numpy(float),
+        "evento": base["evento_conclusao"].to_numpy(int),
+    })
+
+
+def _ajustar_ponderado(X, y_rest, evento, w, alpha):
+    """AFT Log-Normal ponderado (imputação pela mediana + padronização). Devolve os parâmetros."""
+    prep = Preparador()
+    Z = prep.fit_transform(X)
+    aft = LogNormalAFT(alpha).fit(Z, y_rest, evento, w)
+    return {"prep": prep, "b": aft.beta_, "s": float(np.exp(aft.gama_[0])), "ok": bool(aft.resultado_.success)}
+
+
+class ModeloNovoAditivo:
+    """D2 (obra em andamento): P(novo aditivo) × log-normal dos dias novos.
+
+    Covariáveis: log do prazo, folga até o prazo vigente (em múltiplos do prazo original) e % pago.
+    """
+
+    COLS = ["log_prazo", "folga_rel", "pct_pago"]
+
+    def fit(self, tabela: pd.DataFrame, alpha: float = ALPHA_PADRAO):
+        tc = tabela[(tabela["evento"] == 1) & tabela["novo_adit_dias"].notna() & tabela["folga_rel"].notna()]
+        y = (tc["novo_adit_dias"] > 0).to_numpy(int)
+        self.logit_ = _logit_fit(tc[self.COLS], y)
+        pos = tc[tc["novo_adit_dias"] > 0]
+        self.prep_pos_ = Preparador()
+        Z = self.prep_pos_.fit_transform(pos[self.COLS])
+        self.aft_pos_ = LogNormalAFT(alpha).fit(
+            Z, pos["novo_adit_dias"] / pos["prazo"], np.ones(len(pos)), _pesos(pos["id_contrato"].to_numpy())
+        )
+        self.n_linhas_, self.n_com_novo_ = len(tc), int(y.sum())
+        return self
+
+    def probabilidades(self, prazo, f, dias_aditivados, pct_pago=None) -> dict:
+        """{k: P(novo aditivo >= k dias)}, k em LIM_ADITIVO. `dias_aditivados`: já assinados até hoje."""
+        prazo = float(prazo)
+        pct = np.nan if pct_pago is None or pd.isna(pct_pago) else float(pct_pago)
+        x = np.array([[np.log1p(prazo), 1 + float(dias_aditivados) / prazo - float(f), pct]])
+        p_any = float(self.logit_.predict_proba(x)[0])
+        Z = self.prep_pos_.transform(x)
+        mu, s = float(self.aft_pos_.mu(Z)[0]), float(self.aft_pos_.sigma(Z)[0])
+        return {k: (p_any if k == 1 else p_any * float(norm.sf((np.log(k / prazo) - mu) / s))) for k in LIM_ADITIVO}
+
+
+class ModeloRestante:
+    """Tempo que FALTA para terminar, conforme o estado da obra hoje.
+
+    - M1: log do prazo + fração do prazo decorrida (f) + % pago. Vale com f >= RITMO_F_MIN e parcelas.
+    - M0: log do prazo + f. Para obras sem parcelas.
+    - A:  A1h condicionado a "ainda aberta", para obras com menos de RITMO_F_MIN do prazo decorrido.
+    A incerteza soma o ruído do modelo e a dos parâmetros (bootstrap por contrato).
+    """
+
+    def __init__(self, alpha: float = ALPHA_PADRAO, n_boot: int = N_BOOT, n_draws: int = N_DRAWS):
+        self.alpha, self.n_boot, self.n_draws = alpha, n_boot, n_draws
+
+    def fit(self, tabela: pd.DataFrame, estado: pd.DataFrame | None = None):
+        t = tabela[tabela["rest"] > 0].reset_index(drop=True)
+        self.n_linhas_ = len(t)
+        self.n_contratos_ = int(t["id_contrato"].nunique())
+        self.n_eventos_ = int(t["evento"].sum())
+        self.n_censurados_ = self.n_linhas_ - self.n_eventos_
+        self.tem_m1_ = bool(t["pct_pago"].notna().sum() >= 20)
+        self.tem_a_ = estado is not None and len(estado) >= 15
+        colunas = {"M0": ["log_prazo", "f"], "M1": ["log_prazo", "f", "pct_pago"]}
+        if not self.tem_m1_:
+            colunas.pop("M1")
+        self.colunas_ = colunas
+
+        # D2: chance de novo aditivo (precisa dos dias aditivados até cada marco)
+        self.d2_ = None
+        com_adit = t["novo_adit_dias"].notna() & (t["evento"] == 1)
+        if com_adit.sum() >= 30 and int((t.loc[com_adit, "novo_adit_dias"] > 0).sum()) >= 8:
+            self.d2_ = ModeloNovoAditivo().fit(t, self.alpha)
+        self.tem_d2_ = self.d2_ is not None
+
+        rng = np.random.default_rng(SEMENTE)
+        ids = t["id_contrato"].to_numpy()
+        por_id = {k: np.flatnonzero(ids == k) for k in np.unique(ids)}
+        chaves = np.array(list(por_id))
+        por_id_est = {}
+        if self.tem_a_:
+            ide = estado["id_contrato"].to_numpy()
+            por_id_est = {k: np.flatnonzero(ide == k) for k in np.unique(ide)}
+
+        self.completo_, self.boot_ = {}, {}
+        for nome, cols in colunas.items():
+            self.completo_[nome] = _ajustar_ponderado(t[cols], t["rest"], t["evento"], _pesos(ids), self.alpha)
+            self.boot_[nome] = []
+        self.boot_["A"] = []
+        for _ in range(self.n_boot):
+            sorteio = rng.choice(chaves, len(chaves))
+            idx = np.concatenate([por_id[k] for k in sorteio])
+            tb = t.iloc[idx]
+            w = _pesos(tb["id_contrato"].to_numpy())
+            for nome, cols in colunas.items():
+                self.boot_[nome].append(_ajustar_ponderado(tb[cols], tb["rest"], tb["evento"], w, self.alpha))
+            if self.tem_a_:
+                ie = np.concatenate([por_id_est[k] for k in sorteio if k in por_id_est])
+                eb = estado.iloc[ie]
+                prep = Preparador()
+                aft = LogNormalAFT(self.alpha, het=True).fit(prep.fit_transform(eb[["log_prazo"]]), eb["R"], eb["evento"])
+                self.boot_["A"].append({"prep": prep, "b": aft.beta_, "g": aft.gama_, "ok": bool(aft.resultado_.success)})
+        self.z_ = rng.standard_normal((self.n_boot, self.n_draws))
+        self.u_ = rng.uniform(size=(self.n_boot, self.n_draws))
+        self.convergiu = all(p["ok"] for p in self.completo_.values())
+        return self
+
+    def modelo_para(self, f: float, pct_pago) -> str:
+        if self.tem_a_ and f < RITMO_F_MIN:
+            return "A"
+        pct_ok = pct_pago is not None and not pd.isna(pct_pago)
+        return "M1" if (self.tem_m1_ and pct_ok and f >= RITMO_F_MIN) else "M0"
+
+    def amostras_restante(self, prazo_dias: float, f: float, pct_pago=None) -> np.ndarray:
+        """Amostras do tempo que falta, relativo ao prazo original (incerteza do ruído e dos parâmetros)."""
+        nome = self.modelo_para(f, pct_pago)
+        lp = np.log1p(prazo_dias)
+        if nome == "A":
+            mus, sig = [], []
+            for p in self.boot_["A"]:
+                z = float(p["prep"].transform(np.array([[lp]]))[0, 0])
+                mus.append(p["b"][0] + p["b"][1] * z)
+                sig.append(np.exp(p["g"][0] + p["g"][1] * z))
+            mu, s = np.array(mus)[:, None], np.array(sig)[:, None]
+            lo = norm.cdf((np.log(max(f, 1e-8)) - mu) / s)         # P(já terminou até f): descartada
+            q = np.clip(lo + (1 - lo) * self.u_, 1e-9, 1 - 1e-9)
+            return (np.exp(mu + s * norm.ppf(q)) - f).ravel()
+        x = np.array([[lp, f] + ([float(pct_pago)] if nome == "M1" else [])])
+        mus = []
+        for p in self.boot_[nome]:
+            mus.append(p["b"][0] + p["b"][1:] @ p["prep"].transform(x)[0])
+        s = np.array([p["s"] for p in self.boot_[nome]])
+        return np.exp(np.array(mus)[:, None] + s[:, None] * self.z_).ravel()
+
+    def para_contrato(self, pct_pago=None, dias_aditivados: float = 0.0) -> "EstadoContrato":
+        return EstadoContrato(self, pct_pago, dias_aditivados)
+
+
+class EstadoContrato:
+    """Adaptador: expõe a mesma interface de `ModeloObras` (tempo total relativo, condicional a
+    "ainda aberta"), para que `previsao_contrato` e o app funcionem sem mudanças."""
+
+    def __init__(self, modelo: ModeloRestante, pct_pago=None, dias_aditivados: float = 0.0):
+        self.m, self.pct, self.adit = modelo, pct_pago, float(dias_aditivados or 0.0)
+        self.n_eventos_, self.n_censurados_ = modelo.n_eventos_, modelo.n_censurados_
+        self.convergiu = modelo.convergiu
+        self._cache = {}
+
+    def _s(self, prazo, ja):
+        prazo, ja = float(np.atleast_1d(prazo)[0]), float(np.atleast_1d(ja)[0])
+        k = (round(prazo, 3), round(ja, 6))
+        if k not in self._cache:
+            self._cache[k] = np.sort(self.m.amostras_restante(prazo, ja, self.pct))
+        return self._cache[k], ja
+
+    def modelo_usado(self, prazo, ja) -> str:
+        return self.m.modelo_para(float(ja), self.pct)
+
+    def prob_novo_aditivo(self, prazo, ja) -> dict | None:
+        """{k: P(novo aditivo >= k dias)} ou None se a base não tem aditivos datados."""
+        if not self.m.tem_d2_:
+            return None
+        return self.m.d2_.probabilidades(prazo, ja, self.adit, self.pct)
+
+    def cdf_condicional(self, prazo, ja, t_rel):
+        s, ja = self._s(prazo, ja)
+        t = np.asarray(t_rel, dtype=float)
+        return np.where(t <= ja, 0.0, np.searchsorted(s, t - ja, side="right") / len(s))
+
+    def prob_exceder(self, prazo, ja, limite_rel):
+        s, ja = self._s(prazo, ja)
+        lim = float(np.atleast_1d(limite_rel)[0])
+        if lim <= ja:
+            return np.array([1.0])
+        return np.array([1.0 - np.searchsorted(s, lim - ja, side="right") / len(s)])
+
+    def quantil_condicional(self, prazo, ja, q):
+        s, ja = self._s(prazo, ja)
+        return np.array([ja + float(np.quantile(s, q))])
+
+
+def treinar_restante(df_prep: pd.DataFrame, alpha: float = ALPHA_PADRAO) -> ModeloRestante | None:
+    """Ajuste final do modelo do tempo que falta. None se houver poucos dados."""
+    t = tabela_marcos(df_prep)
+    if t["evento"].sum() < MIN_EVENTOS_PASSADO or t["id_contrato"].nunique() < 15:
+        return None
+    return ModeloRestante(alpha).fit(t, tabela_estado(df_prep))
+
+
+def prever_em_andamento_restante(df_prep: pd.DataFrame, modelo: ModeloRestante, usar_pct: bool = True) -> pd.DataFrame:
+    """Contratos em andamento (aptos): marcos de probabilidade, mediana, intervalo e chance de novo aditivo.
+
+    `usar_pct=False` ignora o % pago (use quando a data de corte não é a da base, pois o % pago seria antigo).
+    """
+    a = df_prep[
+        df_prep["grupo_modelagem"].eq("EM_ANDAMENTO_CENSURADO") & df_prep["flag_apto_modelagem"].eq(1)
+    ].copy()
+    if a.empty:
+        return a
+    col = coluna_pct_pago("hoje")
+    linhas = []
+    for _, r in a.iterrows():
+        prazo, dec = float(r["prazo_original_dias"]), float(r["tempo_observado_dias"])
+        pct = r[col] if (usar_pct and col in a.columns and pd.notna(r[col])) else None
+        est = modelo.para_contrato(pct, r["dias_aditivados_app"])
+        ja = dec / prazo
+        p = previsao_contrato(est, prazo, dec, float(r["prazo_vigente_atual_dias"]), MARCOS_DIAS)
+        usado = est.modelo_usado(prazo, ja)
+        linha = {f"prob_ate_original_mais_{m['offset']}": m["prob_ate"] for m in p["original"]}
+        linha.update({
+            "prob_estourar_prazo_original": p["prob_estourar_original"],
+            "prob_estourar_prazo_vigente": p["prob_estourar_vigente"],
+            "duracao_mediana_dias": p["quantis"]["p50"],
+            "dur_p10": p["quantis"]["p10"], "dur_p80": p["quantis"]["p80"], "dur_p90": p["quantis"]["p90"],
+            "modelo_usado": usado,
+            "confianca": ("baixa (início da obra)" if usado == "A"
+                          else "baixa (sem parcelas)" if usado == "M0" and pct is None and usar_pct and modelo.tem_m1_
+                          else "validada"),
+        })
+        novo = est.prob_novo_aditivo(prazo, ja)
+        if novo is not None:
+            linha.update({f"prob_novo_aditivo_{k}": v for k, v in novo.items()})
+        linhas.append(linha)
+    extra = pd.DataFrame(linhas, index=a.index)
+    a = pd.concat([a, extra], axis=1)
+    for nome, dur in (("termino_mediana", "duracao_mediana_dias"), ("termino_p10", "dur_p10"),
+                      ("termino_p80", "dur_p80"), ("termino_p90", "dur_p90")):
+        a[nome] = a["data_os"] + pd.to_timedelta(np.round(a[dur]), unit="D")
+    return a.sort_values("prob_estourar_prazo_vigente", ascending=False)
